@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import "ProfileLogic.js" as ProfileLogic
 
 Rectangle {
     id: cardRoot
@@ -29,13 +30,26 @@ Rectangle {
     }
 
     // Parse time into hours and minutes
-    readonly property int currentHour: {
-        var p = (cardRoot.time || "12:00").split(":");
-        return parseInt(p[0], 10) || 0;
+    readonly property int currentHour: Math.floor(ProfileLogic.parseTimeToMinutes(cardRoot.time) / 60)
+    readonly property int currentMinute: ProfileLogic.parseTimeToMinutes(cardRoot.time) % 60
+
+    // Keep controls synced after model updates even once manual user edits broke declarative bindings
+    onCurrentHourChanged: {
+        if (!hoursSpin.activeFocus && hoursSpin.value !== cardRoot.currentHour) {
+            hoursSpin.value = cardRoot.currentHour;
+        }
     }
-    readonly property int currentMinute: {
-        var p = (cardRoot.time || "12:00").split(":");
-        return parseInt(p[1], 10) || 0;
+
+    onCurrentMinuteChanged: {
+        if (!minutesSpin.activeFocus && minutesSpin.value !== cardRoot.currentMinute) {
+            minutesSpin.value = cardRoot.currentMinute;
+        }
+    }
+
+    onLabelChanged: {
+        if (!labelField.activeFocus && labelField.text !== cardRoot.label) {
+            labelField.text = cardRoot.label;
+        }
     }
 
     implicitWidth: Kirigami.Units.gridUnit * 10
@@ -53,18 +67,11 @@ Rectangle {
 
         onDropped: (drop) => {
             if (drop.hasUrls && drop.urls.length > 0) {
-                var rawStr = drop.urls[0].toString();
-                if (rawStr.indexOf("file://") === 0) {
-                    rawStr = rawStr.substring(7);
+                var cleanPath = ProfileLogic.urlToPath(drop.urls[0]);
+                if (ProfileLogic.isSupportedImagePath(cleanPath)) {
+                    cardRoot.imageAssigned(cardRoot.slotIndex, cleanPath, cleanPath);
+                    drop.accept();
                 }
-                var cleanPath = decodeURIComponent(rawStr);
-                cardRoot.imageAssigned(cardRoot.slotIndex, cleanPath, cleanPath);
-                drop.accept();
-            } else if (drop.source && typeof drop.source.imagePath !== "undefined") {
-                var srcImg = drop.source.imagePath;
-                var srcThumb = drop.source.thumbPath || srcImg;
-                cardRoot.imageAssigned(cardRoot.slotIndex, srcImg, srcThumb);
-                drop.accept();
             }
         }
     }
@@ -147,7 +154,9 @@ Rectangle {
             Image {
                 id: previewImage
                 anchors.fill: parent
-                source: cardRoot.thumbPath ? ("file://" + cardRoot.thumbPath) : (cardRoot.imagePath ? ("file://" + cardRoot.imagePath) : "")
+                source: ProfileLogic.pathToFileUrl(cardRoot.thumbPath || cardRoot.imagePath)
+                sourceSize: Qt.size(320, 320)
+                autoTransform: true
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
                 visible: status === Image.Ready
@@ -199,7 +208,8 @@ Rectangle {
                     return (value < 10 ? "0" : "") + value;
                 }
                 valueFromText: function(text) {
-                    return parseInt(text, 10) || 0;
+                    var parsed = parseInt(text, 10);
+                    return isNaN(parsed) ? 0 : Math.max(0, Math.min(23, parsed));
                 }
 
                 onValueModified: {
@@ -227,7 +237,8 @@ Rectangle {
                     return (value < 10 ? "0" : "") + value;
                 }
                 valueFromText: function(text) {
-                    return parseInt(text, 10) || 0;
+                    var parsed = parseInt(text, 10);
+                    return isNaN(parsed) ? 0 : Math.max(0, Math.min(59, parsed));
                 }
 
                 onValueModified: {
@@ -252,8 +263,9 @@ Rectangle {
                 font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.65)
 
                 onEditingFinished: {
-                    if (text !== cardRoot.label) {
-                        cardRoot.slotLabelEdited(cardRoot.slotIndex, text.trim());
+                    var trimmed = text.trim();
+                    if (trimmed !== cardRoot.label) {
+                        cardRoot.slotLabelEdited(cardRoot.slotIndex, trimmed);
                     }
                 }
             }

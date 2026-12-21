@@ -10,8 +10,13 @@ Item {
 
     property int targetSlotForSinglePicker: -1
     property string activeExportProfileId: ""
+    property string pendingDeleteProfileId: ""
+    property string pendingDeleteProfileName: ""
+    property string pendingPresetType: ""
 
     signal profileCreateAccepted(string name)
+    signal deleteProfileConfirmed(string profileId)
+    signal presetApplyConfirmed(string presetType)
     signal bulkImagesAccepted(var paths)
     signal singleImageAccepted(int slotIndex, string path)
     signal heicImportAccepted(string path)
@@ -25,6 +30,17 @@ Item {
     function openNewProfileDialog() {
         newProfileNameField.text = "";
         newProfileDialog.open();
+    }
+
+    function openDeleteConfirmDialog(profileId, profileName) {
+        pendingDeleteProfileId = profileId;
+        pendingDeleteProfileName = profileName;
+        deleteConfirmDialog.open();
+    }
+
+    function openPresetConfirmDialog(presetType) {
+        pendingPresetType = presetType;
+        presetConfirmDialog.open();
     }
 
     function openBulkImagesDialog() {
@@ -45,13 +61,13 @@ Item {
         heicExportDialog.open();
     }
 
-    // 1. New Profile Dialog
+    // 1. New Profile Dialog (centered on overlay, Enter-to-submit, auto-focused)
     QQC2.Dialog {
         id: newProfileDialog
+        parent: QQC2.Overlay.overlay
+        anchors.centerIn: parent
         title: dialogsRoot.i18nText("Create New Profile")
         standardButtons: QQC2.Dialog.Ok | QQC2.Dialog.Cancel
-        x: Math.round((parent ? (parent.width - width) / 2 : 100))
-        y: Math.round((parent ? (parent.height - height) / 2 : 100))
         modal: true
 
         ColumnLayout {
@@ -65,8 +81,12 @@ Item {
                 id: newProfileNameField
                 placeholderText: dialogsRoot.i18nText("My Dynamic Wallpaper")
                 Layout.fillWidth: true
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 16
+                onAccepted: newProfileDialog.accept()
             }
         }
+
+        onOpened: newProfileNameField.forceActiveFocus()
 
         onAccepted: {
             var name = newProfileNameField.text.trim();
@@ -77,7 +97,63 @@ Item {
         }
     }
 
-    // 2. Bulk Add Images Dialog
+    // 2. Confirm Profile Delete Dialog
+    QQC2.Dialog {
+        id: deleteConfirmDialog
+        parent: QQC2.Overlay.overlay
+        anchors.centerIn: parent
+        title: dialogsRoot.i18nText("Delete Profile?")
+        standardButtons: QQC2.Dialog.Ok | QQC2.Dialog.Cancel
+        modal: true
+
+        QQC2.Label {
+            text: dialogsRoot.i18nText("Permanently delete profile") + " \"" + dialogsRoot.pendingDeleteProfileName + "\"?"
+            wrapMode: Text.WordWrap
+        }
+
+        onAccepted: {
+            var pid = dialogsRoot.pendingDeleteProfileId;
+            dialogsRoot.pendingDeleteProfileId = "";
+            dialogsRoot.pendingDeleteProfileName = "";
+            if (pid) {
+                dialogsRoot.deleteProfileConfirmed(pid);
+            }
+        }
+
+        onRejected: {
+            dialogsRoot.pendingDeleteProfileId = "";
+            dialogsRoot.pendingDeleteProfileName = "";
+        }
+    }
+
+    // 3. Confirm Preset Overwrite Dialog
+    QQC2.Dialog {
+        id: presetConfirmDialog
+        parent: QQC2.Overlay.overlay
+        anchors.centerIn: parent
+        title: dialogsRoot.i18nText("Replace Current Timeline?")
+        standardButtons: QQC2.Dialog.Ok | QQC2.Dialog.Cancel
+        modal: true
+
+        QQC2.Label {
+            text: dialogsRoot.i18nText("Applying a preset will replace all existing slots and remove their assigned images.")
+            wrapMode: Text.WordWrap
+        }
+
+        onAccepted: {
+            var preset = dialogsRoot.pendingPresetType;
+            dialogsRoot.pendingPresetType = "";
+            if (preset) {
+                dialogsRoot.presetApplyConfirmed(preset);
+            }
+        }
+
+        onRejected: {
+            dialogsRoot.pendingPresetType = "";
+        }
+    }
+
+    // 4. Bulk Add Images Dialog
     QtDialogs.FileDialog {
         id: bulkImagesDialog
         title: dialogsRoot.i18nText("Select Images to Add to Timeline")
@@ -98,7 +174,7 @@ Item {
         }
     }
 
-    // 3. Single Image Picker Dialog
+    // 5. Single Image Picker Dialog
     QtDialogs.FileDialog {
         id: singleImageDialog
         title: dialogsRoot.i18nText("Select Wallpaper Image for Slot")
@@ -116,9 +192,13 @@ Item {
                 dialogsRoot.singleImageAccepted(slotIdx, cleanPath);
             }
         }
+
+        onRejected: {
+            dialogsRoot.targetSlotForSinglePicker = -1;
+        }
     }
 
-    // 4. HEIC Import Dialog
+    // 6. HEIC Import Dialog
     QtDialogs.FileDialog {
         id: heicImportDialog
         title: dialogsRoot.i18nText("Select Apple Dynamic .heic Wallpaper")
@@ -136,7 +216,7 @@ Item {
         }
     }
 
-    // 5. HEIC Export Dialog
+    // 7. HEIC Export Dialog
     QtDialogs.FileDialog {
         id: heicExportDialog
         title: dialogsRoot.i18nText("Export Dynamic Wallpaper to .heic")

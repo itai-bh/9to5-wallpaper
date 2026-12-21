@@ -1,8 +1,8 @@
 import QtQuick
 import QtCore
-import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasmoid
 import org.kde.plasma.plasma5support as P5Support
+import "ProfileLogic.js" as ProfileLogic
 
 WallpaperItem {
     id: root
@@ -17,31 +17,80 @@ WallpaperItem {
     readonly property string cfgActiveProfile: (cfg && cfg.ActiveProfile) ? cfg.ActiveProfile : "default-aurora"
     readonly property int cfgProfileRevision: (cfg && cfg.ProfileRevision !== undefined) ? cfg.ProfileRevision : 0
 
-    onCfgActiveProfileChanged: {
-        console.log("[9to5-wallpaper] ActiveProfile configuration property changed to:", cfgActiveProfile);
-        root.reloadProfile();
-    }
+    // Let Plasma extract the dominant wallpaper color when DynamicAccentColor is enabled
+    accentColor: cfgDynamicAccentColor ? "transparent" : cfgFallbackColor
 
-    onCfgProfileRevisionChanged: {
-        console.log("[9to5-wallpaper] ProfileRevision configuration property changed to:", cfgProfileRevision);
-        root.reloadProfile();
-    }
+    // Path constants (decoded filesystem paths)
+    readonly property string profilesDir: ProfileLogic.urlToPath(StandardPaths.writableLocation(StandardPaths.GenericDataLocation) + "/9to5-wallpaper/profiles")
+    readonly property string helperScript: ProfileLogic.urlToPath(Qt.resolvedUrl("../scripts/helper.py"))
 
-    // Dynamic accent color support
-    accentColor: cfgDynamicAccentColor ? activeAccentColor : cfgFallbackColor
-    property color activeAccentColor: "#89b4fa"
-
-    // Path constants
-    readonly property string profilesDir: StandardPaths.writableLocation(StandardPaths.GenericDataLocation) + "/9to5-wallpaper/profiles"
-    readonly property string helperScript: Qt.resolvedUrl("../scripts/helper.py").toString().replace("file://", "")
+    // Bounded decode dimensions to avoid massive RAM/VRAM usage on 5K/6K images
+    readonly property real dpr: Screen.devicePixelRatio || 1.0
+    readonly property int effWidth: Math.ceil((root.width > 0 ? root.width : Screen.width) * dpr)
+    readonly property int effHeight: Math.ceil((root.height > 0 ? root.height : Screen.height) * dpr)
+    readonly property bool useBoundedSourceSize: root.cfgFillMode !== Image.Pad && effWidth > 0 && effHeight > 0
+    readonly property size boundedSourceSize: root.cfgFillMode === Image.PreserveAspectCrop
+        ? Qt.size(Math.max(effWidth, effHeight), Math.max(effWidth, effHeight))
+        : Qt.size(effWidth, effHeight)
 
     // Internal State
     property var activeProfile: null
     property var sortedSlots: []
     property var currentSlot: null
     property string currentImagePath: ""
+    property string pendingImagePath: ""
+    property bool pendingAnimate: false
+    property bool pendingForceReload: false
+    property bool activeIsA: true
     property int appliedProfileRevision: -1
     property bool isInitialized: false
+    property bool isCompleted: false
+    property bool timeEngineActive: false
+    property int profileRequestSeq: 0
+
+    onCfgActiveProfileChanged: {
+        if (root.isCompleted) {
+            root.scheduleReload();
+        }
+    }
+
+    onCfgProfileRevisionChanged: {
+        if (root.isCompleted) {
+            root.scheduleReload();
+        }
+    }
+
+    onCfgDynamicAccentColorChanged: {
+        if (root.isInitialized && root.cfgDynamicAccentColor && Qt.colorEqual(root.accentColor, "transparent")) {
+            root.accentColorChanged();
+        }
+    }
+
+    function frontImage() {
+        return root.activeIsA ? imageA : imageB;
+    }
+
+    function backImage() {
+        return root.activeIsA ? imageB : imageA;
+    }
+
+    function notifyAccentColor() {
+        if (root.cfgDynamicAccentColor && Qt.colorEqual(root.accentColor, "transparent")) {
+            root.accentColorChanged();
+        }
+    }
+
+    function scheduleReload() {
+        reloadCoalesceTimer.restart();
+    }
+
+    // Coalesces duplicate property-change + valueChanged notifications into one reload
+    Timer {
+        id: reloadCoalesceTimer
+        interval: 15
+        repeat: false
+        onTriggered: root.reloadProfile()
+    }
 
     // Base background fallback
     Rectangle {
@@ -51,11 +100,13 @@ WallpaperItem {
         z: 0
     }
 
-    // Dual-Buffer Display Layer 1: Primary Image (Idle Active Frame)
+    // Ping-Pong Dual-Buffer Layer A
     Image {
-        id: primaryImage
+        id: imageA
         anchors.fill: parent
         fillMode: root.cfgFillMode
+        sourceSize: root.useBoundedSourceSize ? root.boundedSourceSize : undefined
+        autoTransform: true
         asynchronous: true
         cache: false
         opacity: 1.0
@@ -63,18 +114,28 @@ WallpaperItem {
 
         onStatusChanged: {
             if (status === Image.Ready) {
-                root.logMessage("INFO", "Primary image loaded successfully: " + source);
+                if (!root.activeIsA && root.pendingImagePath.length > 0) {
+                    root.onIncomingImageReady(imageA);
+                } else if (root.activeIsA) {
+                    root.logMessage("INFO", "Active image ready: " + source);
+                    root.notifyAccentColor();
+                }
             } else if (status === Image.Error) {
-                root.logMessage("ERROR", "Primary image failed to load: " + source);
+                root.logMessage("ERROR", "Image A failed to load: " + source);
+                if (!root.activeIsA && root.pendingImagePath.length > 0) {
+                    root.onIncomingImageError(imageA);
+                }
             }
         }
     }
 
-    // Dual-Buffer Display Layer 2: Secondary Image (Crossfade Target Frame)
+    // Ping-Pong Dual-Buffer Layer B
     Image {
-        id: secondaryImage
+        id: imageB
         anchors.fill: parent
         fillMode: root.cfgFillMode
+        sourceSize: root.useBoundedSourceSize ? root.boundedSourceSize : undefined
+        autoTransform: true
         asynchronous: true
         cache: false
         opacity: 0.0
@@ -82,62 +143,176 @@ WallpaperItem {
 
         onStatusChanged: {
             if (status === Image.Ready) {
-                root.logMessage("INFO", "Secondary image ready for crossfade: " + source);
+                if (root.activeIsA && root.pendingImagePath.length > 0) {
+                    root.onIncomingImageReady(imageB);
+                } else if (!root.activeIsA) {
+                    root.logMessage("INFO", "Active image ready: " + source);
+                    root.notifyAccentColor();
+                }
             } else if (status === Image.Error) {
-                root.logMessage("ERROR", "Secondary image failed to load: " + source);
-                opacityAnimator.stop();
-                secondaryImage.opacity = 0.0;
-                secondaryImage.source = "";
+                root.logMessage("ERROR", "Image B failed to load: " + source);
+                if (root.activeIsA && root.pendingImagePath.length > 0) {
+                    root.onIncomingImageError(imageB);
+                }
             }
         }
+    }
 
-        NumberAnimation on opacity {
-            id: opacityAnimator
-            running: false
-            from: 0.0
-            to: 1.0
-            duration: Math.max(100, root.cfgTransitionDuration)
-            easing.type: Easing.InOutQuad
+    // Standalone crossfade animation targeting whichever buffer is currently incoming
+    NumberAnimation {
+        id: fadeAnimation
+        property: "opacity"
+        from: 0.0
+        to: 1.0
+        duration: Math.max(100, root.cfgTransitionDuration)
+        easing.type: Easing.InOutQuad
+        onFinished: root.completeTransition()
+    }
 
-            onFinished: {
-                // Commit transition to primaryImage and immediately purge secondaryImage texture
-                primaryImage.source = secondaryImage.source;
-                primaryImage.opacity = 1.0;
-                root.currentImagePath = secondaryImage.source.toString();
+    function onIncomingImageReady(img) {
+        if (img !== root.backImage()) {
+            return;
+        }
+        root.logMessage("INFO", "Incoming image ready: " + img.source);
+        if (root.pendingAnimate && root.cfgEnableTransitions && root.cfgTransitionDuration > 0) {
+            img.z = 2;
+            img.opacity = 0.0;
+            root.frontImage().z = 1;
+            fadeAnimation.stop();
+            fadeAnimation.target = img;
+            fadeAnimation.start();
+        } else {
+            root.completeTransition();
+        }
+    }
 
-                // Clear secondaryImage to free VRAM/RAM
-                secondaryImage.source = "";
-                secondaryImage.opacity = 0.0;
+    function onIncomingImageError(img) {
+        fadeAnimation.stop();
+        if (img === root.backImage()) {
+            img.opacity = 0.0;
+            img.source = "";
+        }
+        root.pendingImagePath = "";
+        root.pendingAnimate = false;
+        root.pendingForceReload = false;
+    }
+
+    function completeTransition() {
+        var oldFront = root.frontImage();
+        var newFront = root.backImage();
+
+        newFront.z = 1;
+        newFront.opacity = 1.0;
+
+        oldFront.z = 2;
+        oldFront.opacity = 0.0;
+        oldFront.source = "";
+
+        root.activeIsA = !root.activeIsA;
+        if (root.pendingImagePath.length > 0) {
+            root.currentImagePath = root.pendingImagePath;
+        }
+        root.pendingImagePath = "";
+        root.pendingAnimate = false;
+        root.pendingForceReload = false;
+        root.notifyAccentColor();
+    }
+
+    function clearDisplayedWallpaper() {
+        fadeAnimation.stop();
+        root.pendingImagePath = "";
+        root.pendingAnimate = false;
+        root.pendingForceReload = false;
+        imageA.source = "";
+        imageA.opacity = 1.0;
+        imageA.z = 1;
+        imageB.source = "";
+        imageB.opacity = 0.0;
+        imageB.z = 2;
+        root.activeIsA = true;
+        root.currentImagePath = "";
+    }
+
+    function applyImage(rawImagePath, animate, forceReload) {
+        var normPath = ProfileLogic.normalizePath(rawImagePath);
+        if (!normPath) {
+            root.clearDisplayedWallpaper();
+            return;
+        }
+
+        var targetUrl = ProfileLogic.pathToFileUrl(normPath);
+        var front = root.frontImage();
+        var back = root.backImage();
+
+        if (!forceReload && normPath === root.currentImagePath && front.source.toString() === targetUrl && root.pendingImagePath === "") {
+            return;
+        }
+
+        if (!forceReload && normPath === root.pendingImagePath) {
+            return;
+        }
+
+        // Stop any in-flight crossfade before mutating buffers
+        fadeAnimation.stop();
+        root.pendingImagePath = normPath;
+        root.pendingAnimate = Boolean(animate && root.isInitialized && root.cfgEnableTransitions && root.cfgTransitionDuration > 0);
+        root.pendingForceReload = Boolean(forceReload);
+
+        if (!root.isInitialized) {
+            root.isInitialized = true;
+            front.z = 1;
+            front.opacity = 1.0;
+            back.z = 2;
+            back.opacity = 0.0;
+            back.source = "";
+            if (forceReload) {
+                front.source = "";
             }
+            front.source = targetUrl;
+            root.currentImagePath = normPath;
+            root.pendingImagePath = "";
+            root.pendingAnimate = false;
+            root.pendingForceReload = false;
+            return;
+        }
+
+        back.z = 2;
+        back.opacity = 0.0;
+        front.z = 1;
+        front.opacity = 1.0;
+        if (forceReload || back.source.toString() === targetUrl) {
+            back.source = "";
+        }
+        back.source = targetUrl;
+
+        // If Qt already reports Ready synchronously, trigger transition right away
+        if (back.status === Image.Ready) {
+            root.onIncomingImageReady(back);
         }
     }
 
     // External URL / File Dragged onto Desktop
     onOpenUrlRequested: (url) => {
-        var rawStr = url.toString();
-        if (rawStr.indexOf("file://") === 0) {
-            rawStr = rawStr.substring(7);
-        }
-        var path = decodeURIComponent(rawStr);
+        var path = ProfileLogic.urlToPath(url);
         if (path.toLowerCase().endsWith(".heic")) {
-            console.log("[9to5-wallpaper] Importing dropped HEIC dynamic wallpaper:", path);
-            commandRunner.exec(`python3 ${root.shq(root.helperScript)} unpack-heic ${root.shq(path)}`, (result) => {
+            root.logMessage("INFO", "Importing dropped HEIC dynamic wallpaper: " + path);
+            commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} unpack-heic ${ProfileLogic.shq(path)}`, (result) => {
                 try {
                     var resp = JSON.parse(result.stdout);
                     if (resp.status === "success" && root.cfg) {
                         root.cfg.ActiveProfile = resp.data.profileId;
+                        root.cfg.ProfileRevision = (root.cfg.ProfileRevision || 0) + 1;
                         root.cfg.writeConfig();
-                        root.reloadProfile();
                     }
                 } catch (e) {
-                    console.error("[9to5-wallpaper] Failed to parse unpack output:", e);
+                    root.logMessage("ERROR", "Failed to parse unpack output: " + e);
                 }
             });
         }
     }
 
     // -----------------------------------------------------------------------
-    // Adaptive Delta Scheduling & Resync Engine
+    // Adaptive Delta Scheduling & Wake-from-Sleep Resync Engine
     // -----------------------------------------------------------------------
 
     // Event-Delta Timer: Sleeps until the exact millisecond of the next transition
@@ -150,18 +325,31 @@ WallpaperItem {
         }
     }
 
-    // Low-Priority Heartbeat (fires once every 60s)
+    // Plasma time engine provides minute-aligned ticks and instant clockSkewed wake-from-sleep events
+    P5Support.DataSource {
+        id: timeSource
+        engine: "time"
+        connectedSources: ["Local"]
+        interval: 60000
+        intervalAlignment: P5Support.Types.AlignToMinute
+        onNewData: {
+            root.timeEngineActive = true;
+            root.checkClockSync();
+        }
+    }
+
+    // Fallback heartbeat strictly when time engine has not delivered data
     Timer {
         id: heartbeatTimer
         interval: 60000
         repeat: true
-        running: true
+        running: !root.timeEngineActive
         onTriggered: {
             root.checkClockSync();
         }
     }
 
-    // Helper process executor
+    // Helper process executor with unique invocation keys to prevent callback collisions
     P5Support.DataSource {
         id: commandRunner
         engine: "executable"
@@ -169,12 +357,15 @@ WallpaperItem {
 
         property var callbacks: ({})
         property var outputs: ({})
+        property int requestSeq: 0
 
         function exec(cmd, callback) {
+            requestSeq += 1;
+            var keyedCmd = cmd + " # 9to5-req-" + requestSeq;
             if (callback && typeof callback === "function") {
-                callbacks[cmd] = callback;
+                callbacks[keyedCmd] = callback;
             }
-            commandRunner.connectSource(cmd);
+            commandRunner.connectSource(keyedCmd);
         }
 
         onNewData: function(source, data) {
@@ -204,10 +395,6 @@ WallpaperItem {
     // Core Logic Functions
     // -----------------------------------------------------------------------
 
-    function shq(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
-    }
-
     function logMessage(level, msg) {
         if (level === "ERROR") {
             console.error("[9to5-wallpaper] [" + level + "] " + msg);
@@ -219,11 +406,7 @@ WallpaperItem {
     }
 
     function timeToMinutes(timeStr) {
-        if (!timeStr) return 0;
-        var parts = timeStr.split(":");
-        var hh = parseInt(parts[0], 10) || 0;
-        var mm = parseInt(parts[1], 10) || 0;
-        return (hh * 60 + mm) % 1440;
+        return ProfileLogic.parseTimeToMinutes(timeStr);
     }
 
     function sortProfileSlots() {
@@ -231,25 +414,66 @@ WallpaperItem {
             root.sortedSlots = [];
             return;
         }
-        root.sortedSlots = root.activeProfile.slots.slice().sort((a, b) => {
-            return root.timeToMinutes(a.time) - root.timeToMinutes(b.time);
+        root.sortedSlots = ProfileLogic.sortSlots(root.activeProfile.slots);
+    }
+
+    function applyLoadedProfile(data, reqSeq) {
+        if (reqSeq !== root.profileRequestSeq) {
+            return;
+        }
+        root.activeProfile = data;
+        root.sortProfileSlots();
+        root.updateScheduledSlot(false);
+    }
+
+    function loadProfileViaHelper(profileId, reqSeq) {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} get-profile ${ProfileLogic.shq(profileId)}`, (result) => {
+            if (reqSeq !== root.profileRequestSeq) {
+                return;
+            }
+            if (result.exitCode === 0 && result.stdout.trim().length > 0) {
+                try {
+                    var resp = JSON.parse(result.stdout);
+                    if (resp.status === "success" && resp.data) {
+                        root.logMessage("INFO", "Active profile loaded via helper: " + resp.data.id + " (" + (resp.data.slots ? resp.data.slots.length : 0) + " slots)");
+                        root.applyLoadedProfile(resp.data, reqSeq);
+                        return;
+                    }
+                } catch (e) {
+                    root.logMessage("WARN", "Failed to parse get-profile JSON: " + e);
+                }
+            }
+
+            // Fallback to bootstrap defaults (non-destructive if default-aurora exists)
+            root.logMessage("WARN", "Profile '" + profileId + "' unavailable, initializing defaults...");
+            commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} init-defaults`, (initRes) => {
+                if (reqSeq !== root.profileRequestSeq) {
+                    return;
+                }
+                try {
+                    var res = JSON.parse(initRes.stdout);
+                    if (res.status === "success" && res.data && res.data.profile) {
+                        root.logMessage("INFO", "Default profile ready with " + (res.data.profile.slots ? res.data.profile.slots.length : 0) + " slots");
+                        root.applyLoadedProfile(res.data.profile, reqSeq);
+                    }
+                } catch (err) {
+                    root.logMessage("ERROR", "Failed to initialize default profile: " + err);
+                }
+            });
         });
     }
 
-    function tryLoadSynchronousProfile(profileId) {
+    function tryLoadSynchronousProfile(profileId, reqSeq) {
         try {
-            var baseUrl = root.profilesDir.indexOf("file://") === 0 ? root.profilesDir : ("file://" + root.profilesDir);
-            var profileUrl = baseUrl + "/" + encodeURIComponent(profileId) + ".json";
+            var profileUrl = ProfileLogic.pathToFileUrl(root.profilesDir + "/" + profileId + ".json");
             var xhr = new XMLHttpRequest();
             xhr.open("GET", profileUrl, false);
             xhr.send();
             if ((xhr.status === 200 || xhr.status === 0) && xhr.responseText && xhr.responseText.length > 0) {
                 var data = JSON.parse(xhr.responseText);
-                if (data && data.slots && data.slots.length > 0) {
-                    root.activeProfile = data;
-                    root.sortProfileSlots();
-                    root.updateScheduledSlot(false);
+                if (data && data.slots) {
                     root.logMessage("INFO", "Synchronous profile loaded on frame 0: " + profileId);
+                    root.applyLoadedProfile(data, reqSeq);
                     return true;
                 }
             }
@@ -259,66 +483,58 @@ WallpaperItem {
         return false;
     }
 
-    function reloadProfile() {
-        var profileId = root.cfgActiveProfile;
-        root.logMessage("INFO", "reloadProfile() requested for profile: " + profileId);
-
-        if (root.tryLoadSynchronousProfile(profileId)) {
-            return;
+    function tryLoadAsyncProfile(profileId, reqSeq) {
+        try {
+            var profileUrl = ProfileLogic.pathToFileUrl(root.profilesDir + "/" + profileId + ".json");
+            var xhr = new XMLHttpRequest();
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE) {
+                    return;
+                }
+                if (reqSeq !== root.profileRequestSeq) {
+                    return;
+                }
+                if ((xhr.status === 200 || xhr.status === 0) && xhr.responseText && xhr.responseText.length > 0) {
+                    try {
+                        var data = JSON.parse(xhr.responseText);
+                        if (data && data.slots) {
+                            root.logMessage("INFO", "Async profile loaded: " + profileId);
+                            root.applyLoadedProfile(data, reqSeq);
+                            return;
+                        }
+                    } catch (e) {
+                        root.logMessage("WARN", "Failed to parse async profile JSON: " + e);
+                    }
+                }
+                root.loadProfileViaHelper(profileId, reqSeq);
+            };
+            xhr.open("GET", profileUrl, true);
+            xhr.send();
+        } catch (e) {
+            root.loadProfileViaHelper(profileId, reqSeq);
         }
-
-        root.currentSlot = null;
-        root.sortedSlots = [];
-        root.currentImagePath = "";
-
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} get-profile ${root.shq(profileId)}`, (result) => {
-            if (result.exitCode === 0 && result.stdout.trim().length > 0) {
-                try {
-                    var resp = JSON.parse(result.stdout);
-                    if (resp.status === "success" && resp.data) {
-                        root.activeProfile = resp.data;
-                        root.sortProfileSlots();
-                        root.logMessage("INFO", "Active profile loaded successfully: " + root.activeProfile.id + " ('" + root.activeProfile.name + "') with " + (root.activeProfile.slots ? root.activeProfile.slots.length : 0) + " slots");
-                        root.updateScheduledSlot(false);
-                        return;
-                    }
-                } catch (e) {
-                    root.logMessage("WARN", "Failed to parse get-profile JSON: " + e);
-                }
-            }
-
-            // Fallback to bootstrap defaults
-            root.logMessage("WARN", "Profile '" + profileId + "' unavailable, initializing defaults...");
-            commandRunner.exec(`python3 ${root.shq(root.helperScript)} init-defaults`, (initRes) => {
-                try {
-                    var res = JSON.parse(initRes.stdout);
-                    if (res.status === "success" && res.data && res.data.profile) {
-                        root.activeProfile = res.data.profile;
-                        root.sortProfileSlots();
-                        root.logMessage("INFO", "Default profile initialized with " + (root.activeProfile.slots ? root.activeProfile.slots.length : 0) + " slots");
-                        root.updateScheduledSlot(false);
-                    }
-                } catch (err) {
-                    root.logMessage("ERROR", "Failed to initialize default profile: " + err);
-                }
-            });
-        });
     }
 
-    function updateScheduledSlot(animate) {
-        if (!root.sortedSlots || root.sortedSlots.length === 0) {
-            console.warn("[9to5-wallpaper] updateScheduledSlot called but profile has no slots");
+    function reloadProfile() {
+        var profileId = root.cfgActiveProfile;
+        root.profileRequestSeq += 1;
+        var reqSeq = root.profileRequestSeq;
+        root.logMessage("INFO", "reloadProfile() requested for profile: " + profileId);
+
+        // Synchronous XHR is used ONLY on frame 0 startup/lockscreen to prevent black flash
+        if (!root.isInitialized) {
+            if (root.tryLoadSynchronousProfile(profileId, reqSeq)) {
+                return;
+            }
+            root.loadProfileViaHelper(profileId, reqSeq);
             return;
         }
 
-        var slots = root.sortedSlots;
+        // Subsequent runtime reloads never block plasmashell's main thread
+        root.tryLoadAsyncProfile(profileId, reqSeq);
+    }
 
-        var now = new Date();
-        var currentMins = now.getHours() * 60 + now.getMinutes();
-        var currentSecs = now.getSeconds();
-        var currentMillis = now.getMilliseconds();
-
-        // 1. Find active slot: latest slot where slotMins <= currentMins
+    function findActiveSlotIndex(slots, currentMins) {
         var activeIdx = -1;
         for (var i = 0; i < slots.length; i++) {
             if (root.timeToMinutes(slots[i].time) <= currentMins) {
@@ -327,53 +543,63 @@ WallpaperItem {
                 break;
             }
         }
+        return activeIdx === -1 ? (slots.length - 1) : activeIdx;
+    }
 
-        // Wrap around to previous day's last slot if before the first morning slot
-        if (activeIdx === -1) {
-            activeIdx = slots.length - 1;
+    function updateScheduledSlot(animate) {
+        if (!root.sortedSlots || root.sortedSlots.length === 0) {
+            deltaTimer.stop();
+            root.currentSlot = null;
+            root.appliedProfileRevision = root.cfgProfileRevision;
+            root.clearDisplayedWallpaper();
+            root.isInitialized = true;
+            return;
         }
 
-        var selectedSlot = slots[activeIdx];
-        var nextIdx = (activeIdx + 1) % slots.length;
-        var nextSlot = slots[nextIdx];
+        var slots = root.sortedSlots;
+        var now = new Date();
+        var currentMins = now.getHours() * 60 + now.getMinutes();
+        var currentSecs = now.getSeconds();
+        var currentMillis = now.getMilliseconds();
 
-        // 2. Calculate delta milliseconds until nextSlot
+        var activeIdx = root.findActiveSlotIndex(slots, currentMins);
+        var selectedSlot = slots[activeIdx];
+        var selectedMins = root.timeToMinutes(selectedSlot.time);
+
+        // Skip duplicate slots sharing the same minute timestamp so deltaTimer targets the next distinct change
+        var nextIdx = (activeIdx + 1) % slots.length;
+        for (var step = 1; step < slots.length; step++) {
+            var candidateIdx = (activeIdx + step) % slots.length;
+            if (root.timeToMinutes(slots[candidateIdx].time) !== selectedMins) {
+                nextIdx = candidateIdx;
+                break;
+            }
+        }
+
+        var nextSlot = slots[nextIdx];
         var nextMins = root.timeToMinutes(nextSlot.time);
-        var deltaMinutes = (nextMins > currentMins) ? (nextMins - currentMins) : (1440 - currentMins + nextMins);
+        var deltaMinutes;
+        if (nextMins === selectedMins) {
+            deltaMinutes = 1440;
+        } else {
+            deltaMinutes = (nextMins > currentMins) ? (nextMins - currentMins) : (1440 - currentMins + nextMins);
+        }
         var deltaMs = (deltaMinutes * 60 - currentSecs) * 1000 - currentMillis;
         if (deltaMs <= 500) {
             deltaMs = 1000;
         }
 
-        // Schedule delta timer
         deltaTimer.stop();
         deltaTimer.interval = deltaMs;
         deltaTimer.start();
 
-        console.log("[9to5-wallpaper] Active slot:", selectedSlot.time, "(" + (selectedSlot.label || "unlabeled") + "), next transition at:", nextSlot.time, "in", Math.round(deltaMs / 1000) + "s");
+        root.logMessage("INFO", "Active slot: " + selectedSlot.time + " (" + (selectedSlot.label || "unlabeled") + "), next transition at: " + nextSlot.time + " in " + Math.round(deltaMs / 1000) + "s");
 
-        // 3. Apply active image
         root.currentSlot = selectedSlot;
-        var targetSource = selectedSlot.imagePath ? ("file://" + selectedSlot.imagePath) : "";
         var revisionChanged = (root.appliedProfileRevision !== root.cfgProfileRevision);
         root.appliedProfileRevision = root.cfgProfileRevision;
 
-        if (!root.isInitialized || !animate || !root.cfgEnableTransitions || root.cfgTransitionDuration <= 0) {
-            root.isInitialized = true;
-            if (revisionChanged || targetSource !== root.currentImagePath || primaryImage.source.toString() !== targetSource) {
-                console.log("[9to5-wallpaper] Displaying image immediately (no animation):", targetSource);
-                primaryImage.source = "";
-                primaryImage.source = targetSource;
-            }
-            primaryImage.opacity = 1.0;
-            secondaryImage.source = "";
-            secondaryImage.opacity = 0.0;
-            root.currentImagePath = targetSource;
-        } else if (revisionChanged || targetSource !== root.currentImagePath) {
-            console.log("[9to5-wallpaper] Crossfading to new image:", targetSource);
-            secondaryImage.source = targetSource;
-            opacityAnimator.restart();
-        }
+        root.applyImage(selectedSlot.imagePath || "", animate, revisionChanged);
     }
 
     function checkClockSync() {
@@ -382,44 +608,36 @@ WallpaperItem {
         }
 
         var slots = root.sortedSlots;
-
         var now = new Date();
         var currentMins = now.getHours() * 60 + now.getMinutes();
 
-        var activeIdx = -1;
-        for (var i = 0; i < slots.length; i++) {
-            if (root.timeToMinutes(slots[i].time) <= currentMins) {
-                activeIdx = i;
-            } else {
-                break;
-            }
-        }
-        if (activeIdx === -1) {
-            activeIdx = slots.length - 1;
-        }
-
+        var activeIdx = root.findActiveSlotIndex(slots, currentMins);
         var expectedSlot = slots[activeIdx];
-        if (root.currentSlot && root.currentSlot.time !== expectedSlot.time) {
-            console.log("[9to5-wallpaper] Clock drift or wake detected. Resyncing slot to:", expectedSlot.time);
+        var expectedPath = ProfileLogic.normalizePath(expectedSlot.imagePath || "");
+
+        if (!root.currentSlot
+                || root.currentSlot.time !== expectedSlot.time
+                || (expectedPath !== root.currentImagePath && expectedPath !== root.pendingImagePath)) {
+            root.logMessage("INFO", "Clock drift or wake detected. Resyncing slot to: " + expectedSlot.time);
             root.updateScheduledSlot(true);
         }
     }
 
-    // Reactive Watchers
+    // Reactive Watchers (Profile/Revision only; visual props are declaratively bound)
     Connections {
         target: root.configuration
         ignoreUnknownSignals: true
         function onValueChanged(key, value) {
-            console.log("[9to5-wallpaper] Plasma configuration onValueChanged signal:", key, "=", value);
             if (key === "ActiveProfile" || key === "ProfileRevision") {
-                root.reloadProfile();
-            } else if (key === "FillMode" || key === "EnableTransitions" || key === "TransitionDuration" || key === "FallbackColor") {
-                root.updateScheduledSlot(false);
+                if (root.isCompleted) {
+                    root.scheduleReload();
+                }
             }
         }
     }
 
     Component.onCompleted: {
+        root.isCompleted = true;
         root.reloadProfile();
     }
 }

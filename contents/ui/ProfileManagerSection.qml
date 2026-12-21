@@ -46,11 +46,6 @@ Kirigami.FormLayout {
         return twins;
     }
 
-    Component.onCompleted: {
-        if (parentLayout) twinFormLayouts.push(parentLayout);
-        if (twinLayout) twinFormLayouts.push(twinLayout);
-    }
-
     ColumnLayout {
         Kirigami.FormData.label: profileForm.i18nText("Profile:")
         Kirigami.FormData.buddyFor: profileComboBox
@@ -65,6 +60,7 @@ Kirigami.FormLayout {
                 id: profileComboBox
                 Layout.fillWidth: true
                 Layout.minimumWidth: Kirigami.Units.gridUnit * 8
+                enabled: !profileForm.isBusy
                 model: profileForm.profilesModel
                 textRole: "name"
                 valueRole: "id"
@@ -83,20 +79,21 @@ Kirigami.FormLayout {
                 QQC2.Button {
                     icon.name: "document-new"
                     text: profileForm.i18nText("New")
+                    enabled: !profileForm.isBusy
                     onClicked: profileForm.newProfileRequested()
                 }
 
                 QQC2.Button {
                     icon.name: "edit-copy"
                     text: profileForm.i18nText("Duplicate")
-                    enabled: profileComboBox.currentIndex >= 0
+                    enabled: !profileForm.isBusy && profileComboBox.currentIndex >= 0
                     onClicked: profileForm.duplicateProfileRequested()
                 }
 
                 QQC2.Button {
                     icon.name: "edit-delete"
                     text: profileForm.i18nText("Delete")
-                    enabled: profileComboBox.currentIndex >= 0 && profileForm.profilesModel && profileForm.profilesModel.count > 1
+                    enabled: !profileForm.isBusy && profileComboBox.currentIndex >= 0 && profileForm.profilesModel && profileForm.profilesModel.count > 1
                     onClicked: profileForm.deleteProfileRequested()
                 }
             }
@@ -111,6 +108,7 @@ Kirigami.FormLayout {
                 Layout.fillWidth: true
                 icon.name: "document-new"
                 text: profileForm.i18nText("New")
+                enabled: !profileForm.isBusy
                 onClicked: profileForm.newProfileRequested()
             }
 
@@ -118,7 +116,7 @@ Kirigami.FormLayout {
                 Layout.fillWidth: true
                 icon.name: "edit-copy"
                 text: profileForm.i18nText("Duplicate")
-                enabled: profileComboBox.currentIndex >= 0
+                enabled: !profileForm.isBusy && profileComboBox.currentIndex >= 0
                 onClicked: profileForm.duplicateProfileRequested()
             }
 
@@ -126,7 +124,7 @@ Kirigami.FormLayout {
                 Layout.fillWidth: true
                 icon.name: "edit-delete"
                 text: profileForm.i18nText("Delete")
-                enabled: profileComboBox.currentIndex >= 0 && profileForm.profilesModel && profileForm.profilesModel.count > 1
+                enabled: !profileForm.isBusy && profileComboBox.currentIndex >= 0 && profileForm.profilesModel && profileForm.profilesModel.count > 1
                 onClicked: profileForm.deleteProfileRequested()
             }
         }
@@ -140,13 +138,14 @@ Kirigami.FormLayout {
         QQC2.Button {
             icon.name: "document-import"
             text: profileForm.i18nText("Import .heic Preset")
+            enabled: !profileForm.isBusy
             onClicked: profileForm.importHeicRequested()
         }
 
         QQC2.Button {
             icon.name: "document-export"
             text: profileForm.i18nText("Export Current to .heic")
-            enabled: profileForm.slotsModel && profileForm.slotsModel.count > 0
+            enabled: !profileForm.isBusy && profileForm.slotsModel && profileForm.slotsModel.count > 0
             onClicked: profileForm.exportHeicRequested()
         }
 

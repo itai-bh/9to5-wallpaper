@@ -1,19 +1,67 @@
-
-
 // Convert QML file:// URL to clean filesystem path
 function urlToPath(url) {
     if (!url) return "";
-    var str = url.toString();
+    var str = String(url);
     if (str.indexOf("file://") === 0) {
-        str = str.substring(7);
+        var withoutScheme = str.substring(7);
+        try {
+            return decodeURIComponent(withoutScheme);
+        } catch (e) {
+            return withoutScheme;
+        }
     }
-    return decodeURIComponent(str);
+    return str;
 }
 
-// Convert "HH:mm" time string to minutes from midnight
+// Convert a filesystem path (or file:// URL) into a properly percent-encoded file:// URL
+function pathToFileUrl(path) {
+    if (!path) return "";
+    var clean = urlToPath(path);
+    if (!clean) return "";
+    var parts = clean.split("/");
+    for (var i = 0; i < parts.length; i++) {
+        parts[i] = encodeURIComponent(parts[i]);
+    }
+    var encoded = parts.join("/");
+    if (encoded.indexOf("/") !== 0) {
+        encoded = "/" + encoded;
+    }
+    return "file://" + encoded;
+}
+
+// Normalize a path or file:// URL for equality comparisons
+function normalizePath(p) {
+    if (!p) return "";
+    var clean = urlToPath(p).replace(/\/+/g, "/");
+    if (clean.length > 1) {
+        clean = clean.replace(/\/+$/, "");
+    }
+    return clean;
+}
+
+// POSIX single-quote shell escaping
+function shq(s) {
+    return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+// Check whether a path has a supported image file extension
+function isSupportedImagePath(path) {
+    if (!path) return false;
+    var clean = urlToPath(path);
+    return /\.(jpe?g|png|webp|avif|bmp|gif|tiff?|svg|heic|heif)$/i.test(clean);
+}
+
+// Convert "HH:mm" time string to minutes from midnight [0, 1439]
 function parseTimeToMinutes(t) {
-    var p = (t || "12:00").split(":");
-    return (parseInt(p[0], 10) || 0) * 60 + (parseInt(p[1], 10) || 0);
+    if (!t) return 0;
+    var p = String(t).split(":");
+    var hh = parseInt(p[0], 10);
+    var mm = p.length > 1 ? parseInt(p[1], 10) : 0;
+    if (isNaN(hh)) hh = 0;
+    if (isNaN(mm)) mm = 0;
+    var total = (hh * 60 + mm) % 1440;
+    if (total < 0) total += 1440;
+    return total;
 }
 
 // Format minutes from midnight to "HH:mm" string

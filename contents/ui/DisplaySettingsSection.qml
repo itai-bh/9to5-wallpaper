@@ -41,8 +41,6 @@ Kirigami.FormLayout {
     }
 
     Component.onCompleted: {
-        if (parentLayout) twinFormLayouts.push(parentLayout);
-        if (twinLayout) twinFormLayouts.push(twinLayout);
         var idx = fillModeComboBox.indexOfValue(cfgFillMode);
         if (idx >= 0) fillModeComboBox.currentIndex = idx;
     }
@@ -65,12 +63,13 @@ Kirigami.FormLayout {
             from: 200
             to: 5000
             stepSize: 100
+            snapMode: QQC2.Slider.SnapAlways
             value: 1500
             Layout.fillWidth: true
         }
 
         QQC2.Label {
-            text: (transitionSlider.value / 1000.0).toFixed(1) + "s"
+            text: (Math.round(transitionSlider.value) / 1000.0).toFixed(1) + "s"
             Layout.minimumWidth: Kirigami.Units.gridUnit * 3
         }
     }

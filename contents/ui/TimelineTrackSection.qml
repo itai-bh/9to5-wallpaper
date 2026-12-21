@@ -1,7 +1,10 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
+import "ProfileLogic.js" as ProfileLogic
 
 ColumnLayout {
     id: trackRoot
@@ -27,11 +30,6 @@ ColumnLayout {
     function i18nText(text) {
         return (typeof i18nd !== "undefined") ? i18nd("plasma_wallpaper_org.kde.plasma.9to5", text)
              : (typeof i18n !== "undefined") ? i18n(text) : text;
-    }
-
-    function normalizePath(p) {
-        if (!p) return "";
-        return String(p).replace(/^file:\/\//, "").replace(/\/+$/, "");
     }
 
     QQC2.Label {
@@ -114,7 +112,7 @@ ColumnLayout {
             label: model.label || ""
             imagePath: model.imagePath || ""
             thumbPath: model.thumbPath || ""
-            isBootWallpaper: (trackRoot.bootWallpaperPath.length > 0 && Boolean(model.imagePath) && trackRoot.normalizePath(trackRoot.bootWallpaperPath) === trackRoot.normalizePath(model.imagePath))
+            isBootWallpaper: (trackRoot.bootWallpaperPath.length > 0 && Boolean(model.imagePath) && ProfileLogic.normalizePath(trackRoot.bootWallpaperPath) === ProfileLogic.normalizePath(model.imagePath))
 
             onSlotTimeEdited: (idx, newTime) => trackRoot.slotTimeEdited(idx, newTime)
             onSlotLabelEdited: (idx, newLabel) => trackRoot.slotLabelEdited(idx, newLabel)
@@ -136,41 +134,69 @@ ColumnLayout {
                 anchors.top: parent.top
                 width: Kirigami.Units.gridUnit * 7.5
                 height: Kirigami.Units.gridUnit * 14
-                color: Kirigami.Theme.alternateBackgroundColor
-                border.color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.15)
+                color: addSlotMouse.containsMouse
+                    ? Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.alternateBackgroundColor, Kirigami.Theme.highlightColor, 0.08)
+                    : Kirigami.Theme.alternateBackgroundColor
+                border.color: addSlotMouse.containsMouse
+                    ? Kirigami.Theme.highlightColor
+                    : Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.15)
                 radius: Kirigami.Units.cornerRadius
 
                 ColumnLayout {
                     anchors.centerIn: parent
                     spacing: Kirigami.Units.smallSpacing
 
-                    QQC2.ToolButton {
+                    Kirigami.Icon {
                         Layout.alignment: Qt.AlignHCenter
-                        icon.name: "list-add"
-                        onClicked: trackRoot.addBlankSlotRequested()
+                        implicitWidth: Kirigami.Units.iconSizes.medium
+                        implicitHeight: Kirigami.Units.iconSizes.medium
+                        source: "list-add"
+                        opacity: addSlotMouse.containsMouse ? 1.0 : 0.7
                     }
 
                     QQC2.Label {
                         Layout.alignment: Qt.AlignHCenter
                         text: trackRoot.i18nText("Add Slot")
                         font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.65)
-                        opacity: 0.7
+                        opacity: addSlotMouse.containsMouse ? 1.0 : 0.7
                     }
                 }
 
                 MouseArea {
+                    id: addSlotMouse
                     anchors.fill: parent
+                    hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: trackRoot.addBlankSlotRequested()
                 }
             }
         }
 
+        // Clamped wheel handler: scrolls horizontally only when overflow exists and respects bounds
         WheelHandler {
-            target: timelineListView
-            property: "contentX"
-            orientation: Qt.Vertical
-            rotationScale: Kirigami.Units.gridUnit * 4
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: (event) => {
+                var maxScroll = Math.max(0, timelineListView.contentWidth - timelineListView.width);
+                if (maxScroll <= 0) {
+                    event.accepted = false;
+                    return;
+                }
+                var delta = Math.abs(event.angleDelta.y) >= Math.abs(event.angleDelta.x)
+                    ? -event.angleDelta.y
+                    : -event.angleDelta.x;
+                if (delta === 0) {
+                    event.accepted = false;
+                    return;
+                }
+                var step = (delta / 120.0) * (Kirigami.Units.gridUnit * 5);
+                var nextX = Math.max(0, Math.min(maxScroll, timelineListView.contentX + step));
+                if (nextX === timelineListView.contentX) {
+                    event.accepted = false;
+                    return;
+                }
+                timelineListView.contentX = nextX;
+                event.accepted = true;
+            }
         }
 
         QQC2.ScrollBar.horizontal: QQC2.ScrollBar {

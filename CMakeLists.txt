@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(9to5-wallpaper VERSION 1.0.0 LANGUAGES NONE)
+project(9to5-wallpaper VERSION 1.1.1 LANGUAGES NONE)
 
 find_package(ECM 6.0.0 QUIET NO_MODULE)
 if (ECM_FOUND)

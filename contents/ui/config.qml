@@ -1,7 +1,5 @@
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Layouts
-import QtCore
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasma5support as P5Support
 import "ProfileLogic.js" as ProfileLogic
@@ -11,9 +9,6 @@ ColumnLayout {
     spacing: Kirigami.Units.smallSpacing
 
     property alias formLayout: profileManager
-
-    // Signal consumed by Plasma System Settings to enable the "Apply" button
-    signal configurationChanged()
 
     // Properties injected by Plasma wallpaper configuration dialog
     property var configDialog: null
@@ -34,13 +29,6 @@ ColumnLayout {
             p = p.parent;
         }
         return null;
-    }
-
-    readonly property bool isWideMode: {
-        if (discoveredParentLayout) {
-            return discoveredParentLayout.wideMode;
-        }
-        return root.width >= Kirigami.Units.gridUnit * 30;
     }
 
     // Safe localization helper function
@@ -65,13 +53,24 @@ ColumnLayout {
         }
     }
 
-    function shq(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+    // Pure console logging (never spawns a Python interpreter on UI events)
+    function logMessage(level, msg) {
+        if (level === "ERROR") {
+            console.error("[9to5-wallpaper] [" + level + "] " + msg);
+        } else if (level === "WARN") {
+            console.warn("[9to5-wallpaper] [" + level + "] " + msg);
+        } else {
+            console.log("[9to5-wallpaper] [" + level + "] " + msg);
+        }
     }
 
-    function logMessage(level, msg) {
-        console.log("[9to5-wallpaper] [" + level + "] " + msg);
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} log --level ${root.shq(level)} --message ${root.shq(msg)}`);
+    function showError(msg) {
+        root.errorMessage = msg;
+        root.logMessage("ERROR", msg);
+    }
+
+    function clearError() {
+        root.errorMessage = "";
     }
 
     function buildSyncLockscreenCommand(snapshot) {
@@ -79,82 +78,140 @@ ColumnLayout {
             profileId: profileManager.currentProfileId || root.cfg_ActiveProfile,
             fillMode: root.cfg_FillMode,
             transitions: root.cfg_EnableTransitions ? "true" : "false",
-            duration: root.cfg_TransitionDuration,
+            duration: Math.round(root.cfg_TransitionDuration),
             fallbackColor: root.cfg_FallbackColor ? root.cfg_FallbackColor.toString() : "#1e1e2e",
             revision: root.cfg_ProfileRevision
         };
-        return `python3 ${root.shq(root.helperScript)} sync-lockscreen --profile ${root.shq(s.profileId)} --fill-mode ${root.shq(s.fillMode)} --transitions ${root.shq(s.transitions)} --duration ${root.shq(s.duration)} --fallback-color ${root.shq(s.fallbackColor)} --revision ${root.shq(s.revision)}`;
+        return `python3 ${ProfileLogic.shq(root.helperScript)} sync-lockscreen --profile ${ProfileLogic.shq(s.profileId)} --fill-mode ${ProfileLogic.shq(s.fillMode)} --transitions ${ProfileLogic.shq(s.transitions)} --duration ${ProfileLogic.shq(Math.round(s.duration))} --fallback-color ${ProfileLogic.shq(s.fallbackColor)} --revision ${ProfileLogic.shq(s.revision)}`;
+    }
+
+    function collectSlotsSnapshot() {
+        var slots = [];
+        for (var i = 0; i < slotsListModel.count; i++) {
+            var item = slotsListModel.get(i);
+            slots.push({
+                slotIndex: i,
+                time: item.time,
+                label: item.label || "",
+                imagePath: item.imagePath || "",
+                thumbPath: item.thumbPath || ""
+            });
+        }
+        return slots;
+    }
+
+    function buildCurrentProfileObject(targetId, targetName) {
+        var slots = root.collectSlotsSnapshot();
+        var base = root.activeProfileData || {};
+        var profileObj = {
+            id: targetId,
+            name: targetName || base.name || targetId,
+            version: base.version || "1.0",
+            source: base.source || "user-created",
+            transitionDuration: (base.transitionDuration !== undefined) ? base.transitionDuration : Math.round(root.cfg_TransitionDuration),
+            slots: slots
+        };
+        return profileObj;
     }
 
     function saveConfig() {
+        saveDebounceTimer.stop();
+        var profileId = profileManager.currentProfileId || root.cfg_ActiveProfile;
         var snapshot = {
-            profileId: profileManager.currentProfileId || root.cfg_ActiveProfile,
+            profileId: profileId,
             fillMode: root.cfg_FillMode,
             transitions: root.cfg_EnableTransitions ? "true" : "false",
-            duration: root.cfg_TransitionDuration,
+            duration: Math.round(root.cfg_TransitionDuration),
             fallbackColor: root.cfg_FallbackColor ? root.cfg_FallbackColor.toString() : "#1e1e2e",
             revision: root.cfg_ProfileRevision
         };
-        root.logMessage("INFO", "saveConfig() invoked by Plasma System Settings. Committing profile: " + snapshot.profileId);
-        root.saveActiveProfile(false, null, snapshot);
-    }
 
-    function syncLockscreen(snapshot) {
-        var cmd = root.buildSyncLockscreenCommand(snapshot);
-        commandRunner.exec(cmd, (res) => {
-            if (res.exitCode === 0) {
-                root.logMessage("INFO", "Lock screen configuration synchronized successfully");
-            } else {
-                root.logMessage("WARN", "Lock screen sync reported non-zero exit: " + (res.stderr || res.stdout));
-            }
-        });
+        var syncCmd = root.buildSyncLockscreenCommand(snapshot);
+        var innerCmd = syncCmd;
+        var canSaveSlots = Boolean(
+            profileId
+            && !root.isLoadingProfile
+            && root.loadedProfileId === profileId
+            && root.slotsDirty
+        );
+
+        if (canSaveSlots) {
+            var profileObj = root.buildCurrentProfileObject(profileId);
+            root.activeProfileData = profileObj;
+            root.slotsDirty = false;
+            var payload = JSON.stringify(profileObj);
+            innerCmd = `python3 ${ProfileLogic.shq(root.helperScript)} save-profile ${ProfileLogic.shq(profileId)} --payload ${ProfileLogic.shq(payload)} && ${syncCmd}`;
+        }
+
+        // Detach so closing the settings dialog on OK never kills save-profile / sync-lockscreen mid-flight
+        var detachedCmd = `nohup sh -c ${ProfileLogic.shq(innerCmd)} </dev/null >/dev/null 2>&1 &`;
+        root.logMessage("INFO", "saveConfig() committing profile '" + profileId + "' (saveSlots=" + canSaveSlots + ")");
+        commandRunner.exec(detachedCmd);
     }
 
     function refreshBootWallpaper() {
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} get-boot-wallpaper --user-marker ${root.shq(root.bootMarkerFile)}`, (res) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} get-boot-wallpaper`, (res) => {
             if (res.exitCode === 0 && res.stdout.trim().length > 0) {
                 try {
                     var resp = JSON.parse(res.stdout);
                     if (resp.status === "success" && resp.data && resp.data.imagePath) {
-                        root.currentBootWallpaperPath = resp.data.imagePath.replace("file://", "");
+                        root.currentBootWallpaperPath = ProfileLogic.normalizePath(resp.data.imagePath);
                         root.logMessage("INFO", "Current boot wallpaper recognized: " + root.currentBootWallpaperPath);
                     } else {
                         root.currentBootWallpaperPath = "";
                     }
                 } catch (e) {
-                    console.warn("[9to5-wallpaper] Failed to parse boot wallpaper output:", e);
+                    root.logMessage("WARN", "Failed to parse boot wallpaper output: " + e);
                 }
             }
         });
     }
 
     function setBootWallpaper(imagePath) {
+        if (root.bootActionInFlight) {
+            return;
+        }
         if (!imagePath) {
             root.logMessage("WARN", "No image assigned to slot, cannot set as boot wallpaper");
             return;
         }
-        var cleanImg = imagePath.replace("file://", "");
+        var cleanImg = ProfileLogic.normalizePath(imagePath);
+        root.bootActionInFlight = true;
+        root.clearError();
         root.logMessage("INFO", "Requesting root permission to apply boot wallpaper: " + cleanImg);
-        var cmd = `pkexec python3 ${root.shq(root.helperScript)} set-boot-wallpaper ${root.shq(cleanImg)} --user-marker ${root.shq(root.bootMarkerFile)}`;
+        var cmd = `pkexec python3 ${ProfileLogic.shq(root.helperScript)} set-boot-wallpaper ${ProfileLogic.shq(cleanImg)}`;
         commandRunner.exec(cmd, (res) => {
+            root.bootActionInFlight = false;
             if (res.exitCode === 0) {
                 root.currentBootWallpaperPath = cleanImg;
                 root.logMessage("INFO", "Boot wallpaper successfully applied to login manager!");
+            } else if (res.exitCode === 126 || res.exitCode === 127) {
+                root.logMessage("INFO", "Boot wallpaper authorization canceled by user");
             } else {
-                root.logMessage("WARN", "Set boot wallpaper canceled or failed (code=" + res.exitCode + "): " + (res.stderr || res.stdout));
+                root.showError(root.i18nText("Failed to apply boot wallpaper: ") + (res.stderr || res.stdout).trim());
             }
         });
     }
 
     function removeBootWallpaper() {
+        if (root.bootActionInFlight) {
+            return;
+        }
+        root.bootActionInFlight = true;
+        root.clearError();
         root.logMessage("INFO", "Requesting root permission to remove boot wallpaper");
-        var cmd = `pkexec python3 ${root.shq(root.helperScript)} remove-boot-wallpaper --user-marker ${root.shq(root.bootMarkerFile)}`;
+        var cmd = `pkexec python3 ${ProfileLogic.shq(root.helperScript)} remove-boot-wallpaper`;
         commandRunner.exec(cmd, (res) => {
+            root.bootActionInFlight = false;
             if (res.exitCode === 0) {
                 root.currentBootWallpaperPath = "";
                 root.logMessage("INFO", "Boot wallpaper successfully removed from login manager!");
+                // Clean up any legacy user marker unprivileged (outside pkexec)
+                commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} clear-boot-marker`);
+            } else if (res.exitCode === 126 || res.exitCode === 127) {
+                root.logMessage("INFO", "Boot wallpaper removal canceled by user");
             } else {
-                root.logMessage("WARN", "Remove boot wallpaper canceled or failed (code=" + res.exitCode + "): " + (res.stderr || res.stdout));
+                root.showError(root.i18nText("Failed to remove boot wallpaper: ") + (res.stderr || res.stdout).trim());
             }
         });
     }
@@ -164,7 +221,7 @@ ColumnLayout {
             root.logMessage("WARN", "No image assigned to slot, cannot set as boot wallpaper");
             return;
         }
-        var cleanImg = imagePath.replace("file://", "");
+        var cleanImg = ProfileLogic.normalizePath(imagePath);
         if (root.currentBootWallpaperPath === cleanImg) {
             root.removeBootWallpaper();
         } else {
@@ -172,15 +229,22 @@ ColumnLayout {
         }
     }
 
-    // Internal path helpers
-    readonly property string profilesDir: (StandardPaths.writableLocation(StandardPaths.GenericDataLocation) + "/9to5-wallpaper/profiles").replace("file://", "")
-    readonly property string helperScript: Qt.resolvedUrl("../scripts/helper.py").toString().replace("file://", "")
-    readonly property string bootMarkerFile: (StandardPaths.writableLocation(StandardPaths.GenericDataLocation) + "/9to5-wallpaper/boot_wallpaper_marker.txt").replace("file://", "")
+    // Internal path helpers (decoded filesystem paths)
+    readonly property string helperScript: ProfileLogic.urlToPath(Qt.resolvedUrl("../scripts/helper.py"))
 
     // Internal Models and State
     property var activeProfileData: null
+    property string loadedProfileId: ""
+    property int profileLoadSeq: 0
+    property bool isLoadingProfile: false
     property bool isRefreshing: false
+    property bool attemptedDefaultInit: false
+    property bool isSaving: false
+    property var pendingSave: null
+    property bool slotsDirty: false
+    property bool bootActionInFlight: false
     property string currentBootWallpaperPath: ""
+    property string errorMessage: ""
 
     ListModel {
         id: profilesListModel
@@ -190,7 +254,14 @@ ColumnLayout {
         id: slotsListModel
     }
 
-    // Robust Process Executor (buffers until process exit code is available)
+    Timer {
+        id: saveDebounceTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.saveActiveProfile(true)
+    }
+
+    // Robust Process Executor with unique invocation keys to prevent callback collisions
     P5Support.DataSource {
         id: commandRunner
         engine: "executable"
@@ -198,12 +269,15 @@ ColumnLayout {
 
         property var callbacks: ({})
         property var outputs: ({})
+        property int requestSeq: 0
 
         function exec(cmd, callback) {
+            requestSeq += 1;
+            var keyedCmd = cmd + " # 9to5-req-" + requestSeq;
             if (callback && typeof callback === "function") {
-                callbacks[cmd] = callback;
+                callbacks[keyedCmd] = callback;
             }
-            commandRunner.connectSource(cmd);
+            commandRunner.connectSource(keyedCmd);
         }
 
         onNewData: function(source, data) {
@@ -234,6 +308,22 @@ ColumnLayout {
     // Visual Sections
     // -----------------------------------------------------------------------
 
+    Kirigami.InlineMessage {
+        id: errorBanner
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.largeSpacing
+        Layout.rightMargin: Kirigami.Units.largeSpacing
+        type: Kirigami.MessageType.Error
+        text: root.errorMessage
+        visible: root.errorMessage.length > 0
+        showCloseButton: true
+        onVisibleChanged: {
+            if (!visible) {
+                root.errorMessage = "";
+            }
+        }
+    }
+
     ProfileManagerSection {
         id: profileManager
         parentLayout: root.discoveredParentLayout
@@ -243,13 +333,18 @@ ColumnLayout {
 
         onProfileSelected: (profileId) => {
             if (!root.isRefreshing) {
+                saveDebounceTimer.stop();
                 root.cfg_ActiveProfile = profileId;
                 root.loadActiveProfile(profileId);
             }
         }
         onNewProfileRequested: dialogs.openNewProfileDialog()
         onDuplicateProfileRequested: root.duplicateCurrentProfile()
-        onDeleteProfileRequested: root.deleteCurrentProfile()
+        onDeleteProfileRequested: {
+            var currentId = profileManager.currentProfileId || root.cfg_ActiveProfile;
+            if (!currentId || profilesListModel.count <= 1) return;
+            dialogs.openDeleteConfirmDialog(currentId, profileManager.currentProfileText || currentId);
+        }
         onImportHeicRequested: dialogs.openHeicImportDialog()
         onExportHeicRequested: dialogs.openHeicExportDialog(profileManager.currentProfileId)
     }
@@ -266,16 +361,32 @@ ColumnLayout {
         onAddImagesRequested: dialogs.openBulkImagesDialog()
         onAddBlankSlotRequested: root.addTimeSlot("12:00", "")
         onDistributeEvenlyRequested: root.distributeSlotsEvenly()
-        onPresetSelected: (preset) => root.applyPreset(preset)
+        onPresetSelected: (preset) => {
+            var hasImages = false;
+            for (var i = 0; i < slotsListModel.count; i++) {
+                if (slotsListModel.get(i).imagePath) {
+                    hasImages = true;
+                    break;
+                }
+            }
+            if (hasImages) {
+                dialogs.openPresetConfirmDialog(preset);
+            } else {
+                root.applyPreset(preset);
+            }
+        }
         onSlotTimeEdited: (idx, newTime) => {
+            if (idx < 0 || idx >= slotsListModel.count) return;
             slotsListModel.setProperty(idx, "time", newTime);
-            root.sortAndSaveSlots();
+            root.sortAndSaveSlots(true);
         }
         onSlotLabelEdited: (idx, newLabel) => {
+            if (idx < 0 || idx >= slotsListModel.count) return;
             slotsListModel.setProperty(idx, "label", newLabel);
             root.saveActiveProfile(true);
         }
         onImageAssigned: (idx, newImg, newThumb) => {
+            if (idx < 0 || idx >= slotsListModel.count) return;
             slotsListModel.setProperty(idx, "imagePath", newImg);
             slotsListModel.setProperty(idx, "thumbPath", newThumb);
             root.saveActiveProfile(true);
@@ -284,6 +395,7 @@ ColumnLayout {
         onMoveLeftRequested: (idx) => root.swapSlots(idx, idx - 1)
         onMoveRightRequested: (idx) => root.swapSlots(idx, idx + 1)
         onRemoveRequested: (idx) => {
+            if (idx < 0 || idx >= slotsListModel.count) return;
             slotsListModel.remove(idx);
             root.saveActiveProfile(true);
         }
@@ -306,7 +418,10 @@ ColumnLayout {
         id: dialogs
 
         onProfileCreateAccepted: (name) => root.createNewProfile(name)
+        onDeleteProfileConfirmed: (profileId) => root.deleteProfileById(profileId)
+        onPresetApplyConfirmed: (preset) => root.applyPreset(preset)
         onBulkImagesAccepted: (paths) => {
+            var hadExistingSlots = slotsListModel.count > 0;
             for (var i = 0; i < paths.length; i++) {
                 var p = paths[i];
                 slotsListModel.append({
@@ -316,7 +431,11 @@ ColumnLayout {
                     thumbPath: p
                 });
             }
-            root.distributeSlotsEvenly();
+            if (!hadExistingSlots) {
+                root.distributeSlotsEvenly();
+            } else {
+                root.sortAndSaveSlots(false);
+            }
         }
         onSingleImageAccepted: (slotIdx, path) => {
             if (slotIdx >= 0 && slotIdx < slotsListModel.count) {
@@ -336,16 +455,33 @@ ColumnLayout {
 
     function refreshProfilesList(selectProfileId) {
         root.isRefreshing = true;
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} list-profiles`, (result) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} list-profiles`, (result) => {
             try {
                 var resp = JSON.parse(result.stdout);
-                if (resp.status === "success") {
+                if (resp.status === "success" && resp.data && Array.isArray(resp.data.profiles)) {
+                    var profiles = resp.data.profiles;
+
+                    // First-run bootstrap: initialize default profile if none exist yet
+                    if (profiles.length === 0 && !root.attemptedDefaultInit) {
+                        root.attemptedDefaultInit = true;
+                        root.logMessage("INFO", "No profiles found; initializing default profile...");
+                        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} init-defaults`, (initRes) => {
+                            if (initRes.exitCode === 0) {
+                                root.refreshProfilesList("default-aurora");
+                            } else {
+                                root.isRefreshing = false;
+                                root.showError(root.i18nText("Failed to initialize default profile: ") + (initRes.stderr || initRes.stdout).trim());
+                            }
+                        });
+                        return;
+                    }
+
                     profilesListModel.clear();
                     var foundIdx = -1;
-                    var targetId = selectProfileId || root.cfg_ActiveProfile || (resp.data.profiles.length > 0 ? resp.data.profiles[0].id : "");
+                    var targetId = selectProfileId || root.cfg_ActiveProfile || (profiles.length > 0 ? profiles[0].id : "");
 
-                    for (var i = 0; i < resp.data.profiles.length; i++) {
-                        var p = resp.data.profiles[i];
+                    for (var i = 0; i < profiles.length; i++) {
+                        var p = profiles[i];
                         profilesListModel.append({ id: p.id, name: p.name });
                         if (p.id === targetId) {
                             foundIdx = i;
@@ -359,25 +495,47 @@ ColumnLayout {
                         targetId = profilesListModel.get(0).id;
                     }
 
-                    root.isRefreshing = false;
                     root.cfg_ActiveProfile = targetId;
-                    console.log("[9to5-wallpaper] Config opened, active profile:", targetId, "total profiles:", resp.data.profiles.length);
-                    root.loadActiveProfile(targetId);
+                    root.isRefreshing = false;
+                    root.logMessage("INFO", "Config ready, active profile: " + targetId + ", total profiles: " + profiles.length);
+                    if (targetId) {
+                        root.loadActiveProfile(targetId);
+                    }
+                } else {
+                    root.isRefreshing = false;
+                    root.showError(root.i18nText("Failed to load profiles: ") + (resp.error || "Unknown error"));
                 }
             } catch (e) {
                 root.isRefreshing = false;
-                console.error("[9to5-wallpaper] Failed to list profiles:", e);
+                root.showError(root.i18nText("Failed to parse profile list: ") + e);
             }
         });
     }
 
     function loadActiveProfile(profileId) {
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} get-profile ${root.shq(profileId)}`, (result) => {
+        if (!profileId) {
+            root.activeProfileData = null;
+            root.loadedProfileId = "";
+            root.isLoadingProfile = false;
+            slotsListModel.clear();
+            return;
+        }
+        root.profileLoadSeq += 1;
+        var seq = root.profileLoadSeq;
+        root.isLoadingProfile = true;
+
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} get-profile ${ProfileLogic.shq(profileId)}`, (result) => {
+            if (seq !== root.profileLoadSeq) {
+                return;
+            }
+            root.isLoadingProfile = false;
             if (result.exitCode === 0 && result.stdout.trim().length > 0) {
                 try {
                     var resp = JSON.parse(result.stdout);
                     var data = (resp && resp.data) ? resp.data : resp;
                     root.activeProfileData = data;
+                    root.loadedProfileId = data.id || profileId;
+                    root.slotsDirty = false;
                     slotsListModel.clear();
                     if (data && data.slots) {
                         for (var i = 0; i < data.slots.length; i++) {
@@ -391,77 +549,120 @@ ColumnLayout {
                         }
                     }
                 } catch (e) {
-                    console.error("[9to5-wallpaper] Failed to parse active profile:", e);
+                    root.showError(root.i18nText("Failed to parse profile: ") + e);
                 }
+            } else {
+                root.logMessage("WARN", "Failed to load profile '" + profileId + "': " + (result.stderr || result.stdout));
             }
         });
     }
 
-    function saveActiveProfile(bumpRevision, onSaved, syncSnapshot) {
+    function scheduleDebouncedSave() {
+        root.slotsDirty = true;
+        saveDebounceTimer.restart();
+    }
+
+    function saveActiveProfile(bumpRevision) {
         if (bumpRevision === undefined) {
             bumpRevision = true;
         }
+        saveDebounceTimer.stop();
 
-        var profileId = (syncSnapshot && syncSnapshot.profileId) ? syncSnapshot.profileId : (profileManager.currentProfileId || root.cfg_ActiveProfile);
-        if (!profileId) return;
-
-        var slots = [];
-        for (var i = 0; i < slotsListModel.count; i++) {
-            var item = slotsListModel.get(i);
-            slots.push({
-                slotIndex: i,
-                time: item.time,
-                label: item.label,
-                imagePath: item.imagePath,
-                thumbPath: item.thumbPath
-            });
+        var profileId = profileManager.currentProfileId || root.cfg_ActiveProfile;
+        if (!profileId || root.isLoadingProfile || root.loadedProfileId !== profileId) {
+            return;
         }
 
-        var profileObj = {
-            id: profileId,
-            name: (root.activeProfileData && root.activeProfileData.name) || profileId,
-            slots: slots
+        var profileObj = root.buildCurrentProfileObject(profileId);
+        root.activeProfileData = profileObj;
+        root.slotsDirty = true;
+
+        var saveJob = {
+            profileId: profileId,
+            payload: JSON.stringify(profileObj),
+            bumpRevision: bumpRevision
         };
 
-        var payload = JSON.stringify(profileObj);
-        root.logMessage("INFO", "Saving active profile '" + profileId + "' with " + slots.length + " slots (bumpRevision=" + (bumpRevision ? "true" : "false") + ")");
-        var cmd = `python3 ${root.shq(root.helperScript)} save-profile ${root.shq(profileId)} --payload ${root.shq(payload)}`;
-        if (syncSnapshot) {
-            cmd += " && " + root.buildSyncLockscreenCommand(syncSnapshot);
+        if (root.isSaving) {
+            root.pendingSave = saveJob;
+            return;
         }
+
+        root._executeSaveJob(saveJob);
+    }
+
+    function _executeSaveJob(job) {
+        root.isSaving = true;
+        root.logMessage("INFO", "Saving active profile '" + job.profileId + "' (bumpRevision=" + job.bumpRevision + ")");
+        var cmd = `python3 ${ProfileLogic.shq(root.helperScript)} save-profile ${ProfileLogic.shq(job.profileId)} --payload ${ProfileLogic.shq(job.payload)}`;
         commandRunner.exec(cmd, (result) => {
+            root.isSaving = false;
             if (result.exitCode === 0) {
-                if (bumpRevision) {
+                root.slotsDirty = false;
+                if (job.bumpRevision) {
                     root.cfg_ProfileRevision = root.cfg_ProfileRevision + 1;
                 }
-                root.logMessage("INFO", "Profile '" + profileId + "' saved successfully to disk");
-                if (onSaved && typeof onSaved === "function") {
-                    onSaved(syncSnapshot);
-                }
+                root.logMessage("INFO", "Profile '" + job.profileId + "' saved successfully to disk");
             } else {
-                root.logMessage("ERROR", "Failed to save profile '" + profileId + "': " + (result.stderr || result.stdout));
+                root.showError(root.i18nText("Failed to save profile: ") + (result.stderr || result.stdout).trim());
+            }
+
+            if (root.pendingSave) {
+                var nextJob = root.pendingSave;
+                root.pendingSave = null;
+                root._executeSaveJob(nextJob);
             }
         });
     }
 
-    function sortAndSaveSlots() {
-        var cleanSlots = [];
-        for (var i = 0; i < slotsListModel.count; i++) {
-            var it = slotsListModel.get(i);
-            cleanSlots.push({
-                time: it.time,
-                label: it.label || "",
-                imagePath: it.imagePath || "",
-                thumbPath: it.thumbPath || ""
-            });
+    function sortAndSaveSlots(debounce) {
+        var count = slotsListModel.count;
+        if (count > 1) {
+            // Reorder in place with move() so delegates, focus, scroll position, and thumbnails survive
+            var entries = [];
+            for (var i = 0; i < count; i++) {
+                entries.push({
+                    origIndex: i,
+                    mins: ProfileLogic.parseTimeToMinutes(slotsListModel.get(i).time)
+                });
+            }
+
+            var needsMove = false;
+            for (var c = 1; c < entries.length; c++) {
+                if (entries[c].mins < entries[c - 1].mins) {
+                    needsMove = true;
+                    break;
+                }
+            }
+
+            if (needsMove) {
+                entries.sort(function(a, b) {
+                    if (a.mins !== b.mins) return a.mins - b.mins;
+                    return a.origIndex - b.origIndex;
+                });
+
+                var currentOrder = [];
+                for (var k = 0; k < count; k++) {
+                    currentOrder.push(k);
+                }
+
+                for (var targetIdx = 0; targetIdx < entries.length; targetIdx++) {
+                    var desiredOrig = entries[targetIdx].origIndex;
+                    var fromIdx = currentOrder.indexOf(desiredOrig);
+                    if (fromIdx !== targetIdx && fromIdx >= 0) {
+                        slotsListModel.move(fromIdx, targetIdx, 1);
+                        var moved = currentOrder.splice(fromIdx, 1)[0];
+                        currentOrder.splice(targetIdx, 0, moved);
+                    }
+                }
+            }
         }
 
-        var sorted = ProfileLogic.sortSlots(cleanSlots);
-        slotsListModel.clear();
-        for (var j = 0; j < sorted.length; j++) {
-            slotsListModel.append(sorted[j]);
+        if (debounce) {
+            root.scheduleDebouncedSave();
+        } else {
+            root.saveActiveProfile(true);
         }
-        root.saveActiveProfile(true);
     }
 
     function swapSlots(fromIdx, toIdx) {
@@ -494,7 +695,7 @@ ColumnLayout {
             imagePath: imagePath,
             thumbPath: imagePath
         });
-        root.sortAndSaveSlots();
+        root.sortAndSaveSlots(false);
     }
 
     function distributeSlotsEvenly() {
@@ -521,19 +722,30 @@ ColumnLayout {
         root.saveActiveProfile(true);
     }
 
-    function createNewProfile(name) {
-        var baseId = ProfileLogic.sanitizeProfileId(name);
+    function generateUniqueProfileId(baseId) {
         var newId = baseId;
         var n = 2;
         var exists = function(id) {
-            for (var i = 0; i < profilesListModel.count; i++)
+            for (var i = 0; i < profilesListModel.count; i++) {
                 if (profilesListModel.get(i).id === id) return true;
+            }
             return false;
         };
-        while (exists(newId)) newId = baseId + "-" + (n++);
+        while (exists(newId)) {
+            newId = baseId + "-" + (n++);
+        }
+        return newId;
+    }
+
+    function createNewProfile(name) {
+        var baseId = ProfileLogic.sanitizeProfileId(name);
+        var newId = root.generateUniqueProfileId(baseId);
         var newObj = {
             id: newId,
             name: name,
+            version: "1.0",
+            source: "user-created",
+            transitionDuration: Math.round(root.cfg_TransitionDuration),
             slots: [
                 { slotIndex: 0, time: "06:00", label: "Morning", imagePath: "", thumbPath: "" },
                 { slotIndex: 1, time: "12:00", label: "Noon", imagePath: "", thumbPath: "" },
@@ -542,50 +754,40 @@ ColumnLayout {
             ]
         };
 
+        root.clearError();
         var payload = JSON.stringify(newObj);
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} save-profile ${root.shq(newId)} --payload ${root.shq(payload)}`, (result) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} save-profile ${ProfileLogic.shq(newId)} --payload ${ProfileLogic.shq(payload)}`, (result) => {
             if (result.exitCode === 0) {
-                root.cfg_ActiveProfile = newId;
                 root.cfg_ProfileRevision = root.cfg_ProfileRevision + 1;
                 root.refreshProfilesList(newId);
             } else {
-                root.logMessage("ERROR", "Failed to create profile: " + (result.stderr || result.stdout));
+                root.showError(root.i18nText("Failed to create profile: ") + (result.stderr || result.stdout).trim());
             }
         });
     }
 
     function duplicateCurrentProfile() {
-        if (!root.activeProfileData) return;
         var currentId = profileManager.currentProfileId || root.cfg_ActiveProfile;
+        if (!currentId) return;
         var baseId = currentId + "-copy";
-        var newId = baseId;
-        var n = 2;
-        var exists = function(id) {
-            for (var i = 0; i < profilesListModel.count; i++)
-                if (profilesListModel.get(i).id === id) return true;
-            return false;
-        };
-        while (exists(newId)) newId = baseId + "-" + (n++);
-        var newName = profileManager.currentProfileText + " (Copy)";
+        var newId = root.generateUniqueProfileId(baseId);
+        var newName = (profileManager.currentProfileText || currentId) + " (Copy)";
 
-        var cloned = JSON.parse(JSON.stringify(root.activeProfileData));
-        cloned.id = newId;
-        cloned.name = newName;
-
+        // Clone directly from live slotsListModel so unsaved/recent edits are preserved
+        var cloned = root.buildCurrentProfileObject(newId, newName);
+        root.clearError();
         var payload = JSON.stringify(cloned);
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} save-profile ${root.shq(newId)} --payload ${root.shq(payload)}`, (result) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} save-profile ${ProfileLogic.shq(newId)} --payload ${ProfileLogic.shq(payload)}`, (result) => {
             if (result.exitCode === 0) {
-                root.cfg_ActiveProfile = newId;
                 root.cfg_ProfileRevision = root.cfg_ProfileRevision + 1;
                 root.refreshProfilesList(newId);
             } else {
-                root.logMessage("ERROR", "Failed to duplicate profile: " + (result.stderr || result.stdout));
+                root.showError(root.i18nText("Failed to duplicate profile: ") + (result.stderr || result.stdout).trim());
             }
         });
     }
 
-    function deleteCurrentProfile() {
-        var currentId = profileManager.currentProfileId || root.cfg_ActiveProfile;
+    function deleteProfileById(currentId) {
         if (!currentId || profilesListModel.count <= 1) return;
 
         var nextId = "";
@@ -607,52 +809,68 @@ ColumnLayout {
             }
         }
 
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} delete-profile ${root.shq(currentId)}`, (result) => {
+        // Check whether the active boot wallpaper belongs to the profile being deleted
+        var deletedOwnsBoot = false;
+        if (root.currentBootWallpaperPath) {
+            for (var s = 0; s < slotsListModel.count; s++) {
+                var slotImg = ProfileLogic.normalizePath(slotsListModel.get(s).imagePath);
+                if (slotImg && slotImg === ProfileLogic.normalizePath(root.currentBootWallpaperPath)) {
+                    deletedOwnsBoot = true;
+                    break;
+                }
+            }
+        }
+
+        root.clearError();
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} delete-profile ${ProfileLogic.shq(currentId)}`, (result) => {
             if (result.exitCode === 0) {
-                root.cfg_ActiveProfile = nextId;
                 root.cfg_ProfileRevision = root.cfg_ProfileRevision + 1;
                 root.refreshProfilesList(nextId);
+                if (deletedOwnsBoot) {
+                    root.refreshBootWallpaper();
+                }
             } else {
-                root.logMessage("ERROR", "Failed to delete profile: " + (result.stderr || result.stdout));
+                root.showError(root.i18nText("Failed to delete profile: ") + (result.stderr || result.stdout).trim());
             }
         });
     }
 
     function unpackHeicFile(cleanPath) {
-        root.logMessage("INFO", "heicImportDialog starting unpack on: " + cleanPath);
+        root.logMessage("INFO", "Importing HEIC preset from: " + cleanPath);
+        root.clearError();
         profileManager.isBusy = true;
 
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} unpack-heic ${root.shq(cleanPath)}`, (result) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} unpack-heic ${ProfileLogic.shq(cleanPath)}`, (result) => {
             profileManager.isBusy = false;
             try {
                 var resp = JSON.parse(result.stdout);
                 if (resp.status === "success") {
                     root.logMessage("INFO", "HEIC unpack succeeded, loading profile: " + resp.data.profileId);
-                    root.cfg_ActiveProfile = resp.data.profileId;
                     root.cfg_ProfileRevision = root.cfg_ProfileRevision + 1;
                     root.refreshProfilesList(resp.data.profileId);
                 } else {
-                    root.logMessage("ERROR", "HEIC unpack failed: " + resp.error);
+                    root.showError(root.i18nText("HEIC import failed: ") + (resp.error || "Unknown error"));
                 }
             } catch (e) {
-                root.logMessage("ERROR", "Failed to parse unpack output: " + e + " (stdout=" + result.stdout + ")");
+                root.showError(root.i18nText("Failed to import HEIC file: ") + (result.stderr || e));
             }
         });
     }
 
     function packHeicFile(profileId, targetPath) {
+        root.clearError();
         profileManager.isBusy = true;
-        commandRunner.exec(`python3 ${root.shq(root.helperScript)} pack-heic --profile ${root.shq(profileId)} -o ${root.shq(targetPath)}`, (result) => {
+        commandRunner.exec(`python3 ${ProfileLogic.shq(root.helperScript)} pack-heic --profile ${ProfileLogic.shq(profileId)} -o ${ProfileLogic.shq(targetPath)}`, (result) => {
             profileManager.isBusy = false;
             try {
                 var resp = JSON.parse(result.stdout);
                 if (resp.status === "success") {
                     root.logMessage("INFO", "Successfully exported HEIC to: " + resp.data.outputFile);
                 } else {
-                    root.logMessage("ERROR", "Pack error: " + resp.error);
+                    root.showError(root.i18nText("HEIC export failed: ") + (resp.error || "Unknown error"));
                 }
             } catch (e) {
-                root.logMessage("ERROR", "Failed to parse export output: " + e);
+                root.showError(root.i18nText("Failed to export HEIC file: ") + (result.stderr || e));
             }
         });
     }

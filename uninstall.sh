@@ -7,6 +7,7 @@ echo "Uninstalling KDE Plasma wallpaper extension: ${PACKAGE_ID}"
 
 # Remove the symlink left by the previous installer. Do not follow it.
 USER_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+USER_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}"
 USER_PKG_ROOT="${USER_DATA_HOME}/plasma/wallpapers"
 USER_PKG_DIR="${USER_PKG_ROOT}/${PACKAGE_ID}"
 FIXED_PKG_ROOT="${HOME}/.local/share/plasma/wallpapers"
@@ -38,6 +39,7 @@ if [ "${lockscreen_plugin}" = "${PACKAGE_ID}" ]; then
     kwriteconfig6 --file kscreenlockerrc --group Greeter --key WallpaperPlugin --delete
 fi
 
-rm -rf ~/.cache/plasma* ~/.cache/qmlcache* 2>/dev/null || true
+# Clear only QML bytecode caches (avoid deleting live mmap'd KSharedDataCache plasma* files)
+rm -rf "${USER_CACHE_HOME}"/qmlcache* "${USER_CACHE_HOME}/plasmashell/qmlcache" 2>/dev/null || true
 
 echo "Uninstalled successfully."

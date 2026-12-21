@@ -22,8 +22,8 @@
     </entry>
 
     <entry name="FillMode" type="Int">
-      <label>Image sizing fill mode (1 = PreserveAspectCrop)</label>
-      <default>1</default>
+      <label>Image sizing fill mode (2 = PreserveAspectCrop)</label>
+      <default>2</default>
     </entry>
 
     <entry name="FallbackColor" type="Color">
